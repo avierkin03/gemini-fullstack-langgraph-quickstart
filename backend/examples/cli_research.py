@@ -1,7 +1,7 @@
 import argparse
 from langchain_core.messages import HumanMessage
 from agent.graph import graph
-
+# from backend.src.agent.graph import graph
 
 def main() -> None:
     """Run the research agent from the command line."""
@@ -21,9 +21,10 @@ def main() -> None:
     )
     parser.add_argument(
         "--reasoning-model",
-        default="gemini-2.5-pro-preview-05-06",
+        default="llama-3.1-8b-instant",
         help="Model for the final answer",
     )
+    
     args = parser.parse_args()
 
     state = {
