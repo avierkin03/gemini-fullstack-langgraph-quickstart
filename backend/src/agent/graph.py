@@ -1,4 +1,5 @@
 import os
+import re
 
 from agent.tools_and_schemas import SearchQueryList, Reflection
 from dotenv import load_dotenv
@@ -9,7 +10,6 @@ from langgraph.graph import START, END
 from langchain_core.runnables import RunnableConfig
 
 from langchain_groq import ChatGroq
-from langchain_community.tools.tavily_search import TavilySearchResults
 from langchain_core.messages import HumanMessage
 
 from agent.state import (
@@ -77,20 +77,17 @@ def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerati
     return {"search_query": result.query}
 
 
-def continue_to_web_research(state: QueryGenerationState):
-    """LangGraph node that sends the search queries to the web research node.
-
-    This is used to spawn n number of web research nodes, one for each search query.
-    """
+def continue_to_local_research(state: QueryGenerationState):
     return [
-        Send("web_research", {"search_query": search_query, "id": int(idx)})
+        Send("local_research", {"search_query": search_query, "id": int(idx)})
         for idx, search_query in enumerate(state["search_query"])
     ]
 
 
-def web_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
+def local_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
     configurable = Configuration.from_runnable_config(config)
-    formatted_prompt = web_searcher_instructions.format(
+    
+    formatted_prompt = web_searcher_instructions.format( 
         current_date=get_current_date(),
         research_topic=state["search_query"],
     )
@@ -102,49 +99,52 @@ def web_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
         api_key=os.getenv("GROQ_API_KEY"),
     )
 
-    search_tool = TavilySearchResults(max_results=1)  
-
-    # Bind tool до LLM
-    llm_with_tools = llm.bind_tools([search_tool])
-
-    query_message = HumanMessage(content=formatted_prompt)
-    ai_msg = llm_with_tools.invoke([query_message])
-
+    # Замість tool: локальний пошук
+    search_dir = state.get("search_dir", ".")  # Беремо з state
+    query = state["search_query"].lower()  # Для case-insensitive
     sources_gathered = []
     search_results = ""
-    if ai_msg.tool_calls:
-        for tool_call in ai_msg.tool_calls:
-            result = search_tool.invoke(tool_call["args"])
-            for i, res in enumerate(result, start=1):
-                content = res.get("content", "")[:400] + "..." if len(res.get("content", "")) > 400 else res.get("content", "")
-                
-                sources_gathered.append({
-                    "label": res.get("title", f"Source {i}"),
-                    "short_url": f"[source{i}]",
-                    "value": res["url"]
-                })
-                search_results += f"\nSource {i}: {res['url']}\nContent: {content}\n"
 
-    # summary з результатами 
-    summary_prompt = f"Summarize the following search results for topic '{state['search_query']}':\n{search_results}"
+    # Функція для локального пошуку (проста: скан файлів, шукає матчі)
+    max_results = 1  
+    result_count = 0
+    for root, _, files in os.walk(search_dir):
+        for file in files:
+            if result_count >= max_results:
+                break
+            if file.endswith((".txt", ".py", ".md", ".json", ".csv", ".log", ".ipynb")): 
+                file_path = os.path.join(root, file)
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        content = f.read()
+                        if query in content.lower(): 
+                            # Snippet: 400 chars навколо першого матчу
+                            match_idx = content.lower().find(query)
+                            snippet_start = max(0, match_idx - 200)
+                            snippet = content[snippet_start:snippet_start + 400] + "..." if len(content) > snippet_start + 400 else content[snippet_start:]
+                            
+                            sources_gathered.append({
+                                "label": file,  
+                                "short_url": f"[file:{file}]", 
+                                "value": file_path  
+                            })
+                            search_results += f"\nSource {result_count + 1}: {file_path}\nContent: {snippet}\n"
+                            result_count += 1
+                except Exception as e:
+                    pass  
+
+    summary_prompt = f"Summarize the following search results from local files for topic '{state['search_query']}':\n{search_results}"
     summary_msg = llm.invoke(summary_prompt).content
 
-    citations = []
-    if sources_gathered:
-        citation = {
-            "start_index": 0,                  
-            "end_index": len(summary_msg),      
-            "segments": sources_gathered
-        }
-        citations.append(citation)
-
+    citations = [{"end_index": len(summary_msg), "segments": sources_gathered}]  # Проста версія
     modified_text = insert_citation_markers(summary_msg, citations)
 
     return {
         "sources_gathered": sources_gathered,
         "search_query": [state["search_query"]],
-        "web_research_result": [modified_text],
+        "web_research_result": [modified_text],  
     }
+
 
 def reflection(state: OverallState, config: RunnableConfig) -> ReflectionState:
     """LangGraph node that identifies knowledge gaps and generates potential follow-up queries.
@@ -218,7 +218,7 @@ def evaluate_research(
     else:
         return [
             Send(
-                "web_research",
+                "local_research",
                 {
                     "search_query": follow_up_query,
                     "id": state["number_of_ran_queries"] + int(idx),
@@ -280,7 +280,7 @@ builder = StateGraph(OverallState, config_schema=Configuration)
 
 # Define the nodes we will cycle between
 builder.add_node("generate_query", generate_query)
-builder.add_node("web_research", web_research)
+builder.add_node("local_research", local_research)
 builder.add_node("reflection", reflection)
 builder.add_node("finalize_answer", finalize_answer)
 
@@ -289,13 +289,13 @@ builder.add_node("finalize_answer", finalize_answer)
 builder.add_edge(START, "generate_query")
 # Add conditional edge to continue with search queries in a parallel branch
 builder.add_conditional_edges(
-    "generate_query", continue_to_web_research, ["web_research"]
+    "generate_query", continue_to_local_research, ["local_research"]
 )
 # Reflect on the web research
-builder.add_edge("web_research", "reflection")
+builder.add_edge("local_research", "reflection")
 # Evaluate the research
 builder.add_conditional_edges(
-    "reflection", evaluate_research, ["web_research", "finalize_answer"]
+    "reflection", evaluate_research, ["local_research", "finalize_answer"]
 )
 # Finalize the answer
 builder.add_edge("finalize_answer", END)
