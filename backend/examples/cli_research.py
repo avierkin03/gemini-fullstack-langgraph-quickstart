@@ -1,7 +1,7 @@
 import argparse
 from langchain_core.messages import HumanMessage
 from agent.graph import graph
-
+import os
 
 def main() -> None:
     """Run the research agent from the command line."""
@@ -21,8 +21,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--reasoning-model",
-        default="gemini-2.5-pro-preview-05-06",
+        default="llama-3.1-8b-instant",
         help="Model for the final answer",
+    )
+    parser.add_argument(  
+        "--dir",
+        default=".",  
+        help="Directory to search in for local files",
     )
     args = parser.parse_args()
 
@@ -31,6 +36,7 @@ def main() -> None:
         "initial_search_query_count": args.initial_queries,
         "max_research_loops": args.max_loops,
         "reasoning_model": args.reasoning_model,
+        "search_dir": os.path.abspath(args.dir),
     }
 
     result = graph.invoke(state)

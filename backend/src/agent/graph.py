@@ -1,4 +1,5 @@
 import os
+import re
 
 from agent.tools_and_schemas import SearchQueryList, Reflection
 from dotenv import load_dotenv
@@ -7,7 +8,9 @@ from langgraph.types import Send
 from langgraph.graph import StateGraph
 from langgraph.graph import START, END
 from langchain_core.runnables import RunnableConfig
-from google.genai import Client
+
+from langchain_groq import ChatGroq
+from langchain_core.messages import HumanMessage
 
 from agent.state import (
     OverallState,
@@ -23,21 +26,15 @@ from agent.prompts import (
     reflection_instructions,
     answer_instructions,
 )
-from langchain_google_genai import ChatGoogleGenerativeAI
 from agent.utils import (
-    get_citations,
     get_research_topic,
     insert_citation_markers,
-    resolve_urls,
 )
 
 load_dotenv()
 
-if os.getenv("GEMINI_API_KEY") is None:
-    raise ValueError("GEMINI_API_KEY is not set")
-
-# Used for Google Search API
-genai_client = Client(api_key=os.getenv("GEMINI_API_KEY"))
+if os.getenv("GROQ_API_KEY") is None:
+    raise ValueError("GROQ_API_KEY is not set")
 
 
 # Nodes
@@ -60,13 +57,12 @@ def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerati
     if state.get("initial_search_query_count") is None:
         state["initial_search_query_count"] = configurable.number_of_initial_queries
 
-    # init Gemini 2.0 Flash
-    llm = ChatGoogleGenerativeAI(
+    llm = ChatGroq(  
         model=configurable.query_generator_model,
         temperature=1.0,
-        max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
+        api_key=os.getenv("GROQ_API_KEY"),
     )
+
     structured_llm = llm.with_structured_output(SearchQueryList)
 
     # Format the prompt
@@ -81,58 +77,72 @@ def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerati
     return {"search_query": result.query}
 
 
-def continue_to_web_research(state: QueryGenerationState):
-    """LangGraph node that sends the search queries to the web research node.
-
-    This is used to spawn n number of web research nodes, one for each search query.
-    """
+def continue_to_local_research(state: QueryGenerationState):
     return [
-        Send("web_research", {"search_query": search_query, "id": int(idx)})
+        Send("local_research", {"search_query": search_query, "id": int(idx)})
         for idx, search_query in enumerate(state["search_query"])
     ]
 
 
-def web_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
-    """LangGraph node that performs web research using the native Google Search API tool.
-
-    Executes a web search using the native Google Search API tool in combination with Gemini 2.0 Flash.
-
-    Args:
-        state: Current graph state containing the search query and research loop count
-        config: Configuration for the runnable, including search API settings
-
-    Returns:
-        Dictionary with state update, including sources_gathered, research_loop_count, and web_research_results
-    """
-    # Configure
+def local_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
     configurable = Configuration.from_runnable_config(config)
-    formatted_prompt = web_searcher_instructions.format(
+    
+    formatted_prompt = web_searcher_instructions.format( 
         current_date=get_current_date(),
         research_topic=state["search_query"],
     )
 
-    # Uses the google genai client as the langchain client doesn't return grounding metadata
-    response = genai_client.models.generate_content(
+    # Init LLM з Groq
+    llm = ChatGroq(
         model=configurable.query_generator_model,
-        contents=formatted_prompt,
-        config={
-            "tools": [{"google_search": {}}],
-            "temperature": 0,
-        },
+        temperature=0,
+        api_key=os.getenv("GROQ_API_KEY"),
     )
-    # resolve the urls to short urls for saving tokens and time
-    resolved_urls = resolve_urls(
-        response.candidates[0].grounding_metadata.grounding_chunks, state["id"]
-    )
-    # Gets the citations and adds them to the generated text
-    citations = get_citations(response, resolved_urls)
-    modified_text = insert_citation_markers(response.text, citations)
-    sources_gathered = [item for citation in citations for item in citation["segments"]]
+
+    # Замість tool: локальний пошук
+    search_dir = state.get("search_dir", ".")  # Беремо з state
+    query = state["search_query"].lower()  # Для case-insensitive
+    sources_gathered = []
+    search_results = ""
+
+    # Функція для локального пошуку (проста: скан файлів, шукає матчі)
+    max_results = 1  
+    result_count = 0
+    for root, _, files in os.walk(search_dir):
+        for file in files:
+            if result_count >= max_results:
+                break
+            if file.endswith((".txt", ".py", ".md", ".json", ".csv", ".log", ".ipynb")): 
+                file_path = os.path.join(root, file)
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        content = f.read()
+                        if query in content.lower(): 
+                            # Snippet: 400 chars навколо першого матчу
+                            match_idx = content.lower().find(query)
+                            snippet_start = max(0, match_idx - 200)
+                            snippet = content[snippet_start:snippet_start + 400] + "..." if len(content) > snippet_start + 400 else content[snippet_start:]
+                            
+                            sources_gathered.append({
+                                "label": file,  
+                                "short_url": f"[file:{file}]", 
+                                "value": file_path  
+                            })
+                            search_results += f"\nSource {result_count + 1}: {file_path}\nContent: {snippet}\n"
+                            result_count += 1
+                except Exception as e:
+                    pass  
+
+    summary_prompt = f"Summarize the following search results from local files for topic '{state['search_query']}':\n{search_results}"
+    summary_msg = llm.invoke(summary_prompt).content
+
+    citations = [{"end_index": len(summary_msg), "segments": sources_gathered}]  # Проста версія
+    modified_text = insert_citation_markers(summary_msg, citations)
 
     return {
         "sources_gathered": sources_gathered,
         "search_query": [state["search_query"]],
-        "web_research_result": [modified_text],
+        "web_research_result": [modified_text],  
     }
 
 
@@ -162,13 +172,14 @@ def reflection(state: OverallState, config: RunnableConfig) -> ReflectionState:
         research_topic=get_research_topic(state["messages"]),
         summaries="\n\n---\n\n".join(state["web_research_result"]),
     )
+
     # init Reasoning Model
-    llm = ChatGoogleGenerativeAI(
-        model=reasoning_model,
+    llm = ChatGroq(  
+        model=configurable.query_generator_model,
         temperature=1.0,
-        max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
+        api_key=os.getenv("GROQ_API_KEY"),
     )
+
     result = llm.with_structured_output(Reflection).invoke(formatted_prompt)
 
     return {
@@ -207,7 +218,7 @@ def evaluate_research(
     else:
         return [
             Send(
-                "web_research",
+                "local_research",
                 {
                     "search_query": follow_up_query,
                     "id": state["number_of_ran_queries"] + int(idx),
@@ -241,12 +252,11 @@ def finalize_answer(state: OverallState, config: RunnableConfig):
         summaries="\n---\n\n".join(state["web_research_result"]),
     )
 
-    # init Reasoning Model, default to Gemini 2.5 Flash
-    llm = ChatGoogleGenerativeAI(
-        model=reasoning_model,
-        temperature=0,
-        max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
+    # init Reasoning Model
+    llm = ChatGroq(  
+        model=configurable.query_generator_model,
+        temperature=1.0,
+        api_key=os.getenv("GROQ_API_KEY"),
     )
     result = llm.invoke(formatted_prompt)
 
@@ -270,7 +280,7 @@ builder = StateGraph(OverallState, config_schema=Configuration)
 
 # Define the nodes we will cycle between
 builder.add_node("generate_query", generate_query)
-builder.add_node("web_research", web_research)
+builder.add_node("local_research", local_research)
 builder.add_node("reflection", reflection)
 builder.add_node("finalize_answer", finalize_answer)
 
@@ -279,13 +289,13 @@ builder.add_node("finalize_answer", finalize_answer)
 builder.add_edge(START, "generate_query")
 # Add conditional edge to continue with search queries in a parallel branch
 builder.add_conditional_edges(
-    "generate_query", continue_to_web_research, ["web_research"]
+    "generate_query", continue_to_local_research, ["local_research"]
 )
 # Reflect on the web research
-builder.add_edge("web_research", "reflection")
+builder.add_edge("local_research", "reflection")
 # Evaluate the research
 builder.add_conditional_edges(
-    "reflection", evaluate_research, ["web_research", "finalize_answer"]
+    "reflection", evaluate_research, ["local_research", "finalize_answer"]
 )
 # Finalize the answer
 builder.add_edge("finalize_answer", END)
